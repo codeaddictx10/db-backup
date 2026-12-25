@@ -3,3 +3,5 @@
 *.md
 hooks/
 .env.example
+_repo/
+tests/

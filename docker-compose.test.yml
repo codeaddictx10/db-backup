@@ -1,43 +1,47 @@
+# By hand: docker compose -f docker-compose.test.yml up --build
+# Scripted: tests/pitr.sh (sets the variables below to run isolated copies)
 services:
   db:
-    image: mysql:8.4
+    image: ${BASE_IMAGE:-mysql:8.4}
+    command: --server-id=1 --log-bin=mysql-bin --binlog-format=ROW --performance-schema=OFF
     environment:
       MYSQL_ROOT_PASSWORD: rootpw
       MYSQL_DATABASE: app_production
-      MYSQL_USER: backup
-      MYSQL_PASSWORD: backuppw
-    ports: ["3307:3306"]          # 3307 avoids clashing with a local mysql
+    volumes:
+      - ./tests/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports: ["${TEST_DB_PORT:-3307}:3306"]   # 3307 avoids clashing with a local mysql
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-prootpw"]
-      interval: 5s
+      # Over TCP: the image's init phase runs a socket-only server first
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-prootpw"]
+      interval: 2s
       timeout: 3s
-      retries: 10
+      retries: 60
     networks: [test]
 
   backup:
     build:
       context: .
       args:
-        BASE_IMAGE: mysql:8.4
-        TARGETARCH: arm64
+        BASE_IMAGE: ${BASE_IMAGE:-mysql:8.4}
+        TARGETARCH: ${TEST_ARCH:-arm64}
     init: true
     environment:
       TZ: Africa/Lagos
       DB_ENGINE: mysql
       DB_HOST: db
-      DB_USER: root
-      DB_PASSWORD: rootpw
+      DB_USER: backup
+      DB_PASSWORD: backuppw
       DB_NAME: app_production
       BACKUP_LABEL: local-test
-      BACKUP_CRON: "*/2 * * * *"     # every 2 min, so you're not waiting for 04:00
-      RETENTION: 1d
+      BINLOG_ENABLED: ${BINLOG_ENABLED:-true}
+      BINLOG_UPLOAD_CRON: ${BINLOG_UPLOAD_CRON:-*/2 * * * *}   # so you're not waiting an hour
       MIN_INTERVAL_HOURS: 0          # disable the gate while testing
       RUN_ON_START: "true"
       RESTIC_REPOSITORY: /repo
       RESTIC_PASSWORD: testpass
       NOTIFIER: none                 # switch to telegram once the pipeline works
     volumes:
-      - ./_repo:/repo                # visible on your Mac — inspect it
+      - ${TEST_REPO:-./_repo}:/repo  # visible on your Mac — inspect it
       - restic-cache:/cache
       - backup-state:/state
       - ./hooks:/app/hooks:ro
