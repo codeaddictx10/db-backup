@@ -2,20 +2,24 @@
 
 Scheduled, encrypted database backups to any S3-compatible storage (built for Cloudflare R2), with Telegram/Slack notifications and a tested restore path.
 
-One image, any database engine. Twice-daily by default, 7-day rolling retention, catch-up after host reboots.
+One image per database engine.
+
+- **MySQL 8.4 and 9.7:** a full dump once a week plus continuous binlog streaming, so you can restore to any second of the last 7 days.
+- **PostgreSQL and MongoDB:** full dumps twice a day, kept for 7 days.
 
 ---
 
 ## What it does
 
 - Dumps your database on a cron schedule from a sidecar container
-- Compresses, **encrypts client-side**, and uploads via [restic](https://restic.net) to R2/S3
-- Prunes anything older than the retention window on every run
+- For MySQL, streams the binlogs all the time and uploads them hourly ([how it works](#mysql-weekly-base--binlogs))
+- Deduplicates, compresses, **encrypts client-side**, and uploads via [restic](https://restic.net) to R2/S3
+- Prunes anything older than the retention window
 - Notifies Telegram or Slack on start, success, and failure — naming the stage that failed
-- Runs a catch-up backup on container start, so a host reboot doesn't silently skip a window
+- Catches up a missed backup on container start, so a host reboot doesn't silently skip a window
 - Restores to any target with one command
 
-**Engines:** MySQL, PostgreSQL, MongoDB (adding one is an 8-line file — see [Drivers](#drivers))
+**Engines:** MySQL, PostgreSQL, MongoDB (adding one is one small file — see [Drivers](#drivers))
 
 ---
 
@@ -25,9 +29,82 @@ Three decisions drive everything else. Understanding them will save you from bre
 
 **Engine-specific code lives in one file per engine.** `backup.sh` never knows what database it's talking to — it calls `driver_dump` and `driver_ext`. That's why adding Mongo didn't require touching the backup logic, and why you can point this at a managed database in another datacentre without changing the image.
 
-**The dump goes to a temp file, not piped straight into restic.** If `mysqldump` dies at 80%, `set -o pipefail` catches it and the run aborts *before* restic snapshots a truncated dump. Streaming directly would cheerfully archive half a database and report success. This is the most dangerous mistake available in a backup script.
+**The dump streams straight into restic, and a failed dump saves nothing.** restic runs the dump command itself (`--stdin-from-command`), so it sees the exit code. If `mysqldump` dies at 80%, restic exits with an error and creates no snapshot. Piping the usual way (`mysqldump | restic backup --stdin`) would archive half a database and report success. There is no temp file, so you don't need free disk space the size of your database.
+
+**Dumps are not compressed before restic gets them.** restic cuts data into chunks and only uploads chunks it hasn't seen. After `gzip`, one changed row changes every byte that follows, so every snapshot is a full copy. restic compresses the chunks itself.
 
 **Retention is `restic forget`, never an S3 lifecycle rule.** restic's pack files don't map one-to-one onto daily snapshots. A lifecycle rule that deletes objects by age will silently corrupt the repository. Leave R2 lifecycle rules **off**.
+
+---
+
+## MySQL: weekly base + binlogs
+
+A full dump reads the whole database, however little has changed. MySQL already writes every change to its binary logs, so:
+
+```
+MySQL ──(weekly)──── mysqldump ────────────────────► restic, tag <label>-base
+  └────(always)───── mysqlbinlog ─► /state/binlogs ──(hourly)─► restic, tag <label>-binlog
+```
+
+- **Base** (`BASE_CRON`, Sundays 03:03): a full dump, tagged with the exact binlog position it matches (`binlog-pos=mysql-bin.000014:48213`).
+- **Streamer** (always running): copies binlogs from the server as they are written. It reconnects by itself and continues from the newest file it has.
+- **Upload** (`BINLOG_UPLOAD_CRON`, hourly): checks the streamer has caught up with the server, then snapshots the binlogs. It tells you if the streamer is behind. The snapshot is tagged `synced-to=<time>`, and restore refuses to go past that time.
+- **Prune** (`PRUNE_CRON`, daily 02:23): applies retention. Pruning locks the repository, so it runs once a day at a quiet hour.
+
+To restore, it loads the newest base before your target time, then replays the binlogs from that base's position up to the target.
+
+If the streamer or the scheduler dies, the container exits and Docker restarts it, so keep `restart: unless-stopped`.
+
+### Why keep 14 days to restore the last 7
+
+Binlogs are useless without the base they start from. To restore to 7 days ago you need the base taken *before* that moment, and that base can itself be almost 7 days older:
+
+> retention = restore window (7 days) + time between bases (7 days) = 14 days
+
+With a flat 7-day rule, the base is deleted on day 8 and every binlog that depends on it becomes useless. So there are two rules:
+
+| Tag | Rule |
+|---|---|
+| `<label>-base` | the last `BASE_KEEP_LAST` (2), and everything within 14 days |
+| `<label>-binlog` | everything within `BINLOG_RETENTION` (15 days) |
+
+The 14-day part protects you when you take an extra base by hand. Counting alone would push out an older base you still need.
+
+**If you change `BASE_CRON` to less often than weekly, this no longer adds up.** More often is fine.
+
+### What the server needs
+
+`log_bin` on, `binlog_format=ROW`, `binlog_row_image=FULL` (all MySQL 8.4 defaults), and `binlog_expire_logs_seconds` well above the longest time the backup container could be down. 7 days (`604800`) is a good value.
+
+### Pitfalls
+
+- **Binlogs must outlive a streamer outage.** If the server deletes a binlog before it was copied, there is a gap that nothing can replay across. You get a "binlog chain broken" alert with the command to take a new base.
+- **Take a new base right after** a MySQL major upgrade, a server rebuild, or a production restore: `docker compose exec backup /app/backup.sh --force`.
+- **Binlogs cover the whole server**, not one database. Restore replays only `DB_NAME`. Everything in the binlogs is uploaded though, including other databases on that server.
+- **Run schema changes with the database selected.** The replay filter looks at the *current* database, so `CREATE TABLE app.x` run without `USE app` is skipped, and later rows for that table make the restore fail. A normal app connection or migration tool always selects it.
+- **The base takes a short global read lock** to record its position. If a long query blocks that lock, the dump gives up after 30 seconds instead of stalling every write, and you get a failure alert. Keep long reports away from `BASE_CRON`.
+
+### Turning it off
+
+`BINLOG_ENABLED=false` gives you plain full dumps on `BACKUP_CRON`, kept for `RETENTION`.
+
+---
+
+## Upgrading from v0.2.x (MySQL)
+
+1. Add the new grants **first**, or backups fail:
+   ```sql
+   GRANT REPLICATION SLAVE, REPLICATION CLIENT, RELOAD ON *.* TO 'backup'@'%';
+   ```
+2. Remove `BACKUP_CRON` and `RETENTION` from `.env`. They are ignored now, with a warning in the log.
+3. Make sure `/state` is on a volume with room for 15 days of binlogs.
+4. Start the new version. It takes the first base straight away, and point-in-time restore works from then on.
+5. Old snapshots (tag `<label>`, `.sql.gz`) still restore with `restore.sh <id>`. Nothing deletes them automatically. Once you have 14 days of new backups:
+   ```bash
+   docker compose exec backup restic forget --tag <label> --unsafe-allow-remove-all --prune --dry-run   # check, then drop --dry-run
+   ```
+
+For every engine, `post-backup.sh` no longer gets `$DUMP_FILE`, because there is no dump file any more. Use `$SNAPSHOT_ID` with `restic dump`.
 
 ---
 
@@ -45,11 +122,12 @@ Least privilege — root is unnecessary.
 -- MySQL
 CREATE USER 'backup'@'%' IDENTIFIED BY 'change-me';
 GRANT SELECT, SHOW VIEW, TRIGGER, EVENT, LOCK TABLES ON app_production.* TO 'backup'@'%';
-GRANT SHOW_ROUTINE ON *.* TO 'backup'@'%';
-FLUSH PRIVILEGES;
+GRANT SHOW_ROUTINE, REPLICATION SLAVE, REPLICATION CLIENT, RELOAD ON *.* TO 'backup'@'%';
 ```
 
 `SHOW VIEW` covers views and `TRIGGER` covers `--triggers`; omit either and the dump fails partway through. `SHOW_ROUTINE` covers `--routines`, and it's the dangerous one to miss: without it the dump **succeeds but silently leaves out every stored procedure and function**. It's a global privilege (MySQL 8.0.20+), so it has to be granted `ON *.*`.
+
+The last three are for point-in-time recovery: `REPLICATION SLAVE` lets the streamer read binlogs, `REPLICATION CLIENT` lets it ask the server which binlogs exist, and `RELOAD` is needed for the short lock that records the base's binlog position. Skip them only with `BINLOG_ENABLED=false`. Restores run as a separate admin user.
 
 On MySQL 9, masking policies (`CREATE MASKING POLICY`) are not backed up: reading them needs access to the `mysql` system schema, which a backup user shouldn't have. If you use them, recreate them from your migrations after a restore.
 
@@ -74,7 +152,7 @@ openssl rand -base64 32
 
 ```bash
 # ---------- timezone ----------
-# Without this, "0 4,18 * * *" fires at 04:00 UTC
+# Without this, cron times are UTC
 TZ=Africa/Lagos
 
 # ---------- database ----------
@@ -86,9 +164,19 @@ DB_PASSWORD=change-me
 DB_NAME=app_production
 
 # ---------- schedule & retention ----------
-BACKUP_CRON=0 4,18 * * *
-RETENTION=7d
-MIN_INTERVAL_HOURS=10              # MUST be below the shortest gap between runs
+# MySQL
+BINLOG_ENABLED=true                # false = plain dumps with the two settings below
+BASE_CRON=3 3 * * 0                # weekly full dump
+BINLOG_UPLOAD_CRON=7 * * * *       # hourly
+PRUNE_CRON=23 2 * * *              # daily; keep it away from BASE_CRON
+BASE_KEEP_LAST=2
+BINLOG_RETENTION=15d               # restore window (7d) + base interval (7d) + 1
+BINLOG_DIR=/state/binlogs          # must be on a volume
+BINLOG_SERVER_ID=1001              # must differ from every server and replica
+# PostgreSQL, MongoDB, or BINLOG_ENABLED=false
+# BACKUP_CRON=0 4,18 * * *
+# RETENTION=7d
+MIN_INTERVAL_HOURS=10              # MUST be below the shortest gap between dumps
 RUN_ON_START=true
 BACKUP_LABEL=idice-prod            # restic tag; scopes retention per database
 
@@ -141,7 +229,7 @@ docker compose up -d backup
 docker compose logs -f backup
 ```
 
-You should see: config validated → repository initialised → startup backup → Telegram success → handoff to supercronic.
+You should see: config validated → repository initialised → schedule → streamer started → first base → Telegram success. (Without binlogs: startup backup → Telegram success → handoff to supercronic.)
 
 ### 6. Run the restore drill
 
@@ -150,7 +238,7 @@ Do this **today**. Until a restore has produced correct row counts, you have an 
 On any machine with Docker — no clone needed:
 
 ```bash
-VERSION=v0.2.0   # the release your backup container runs
+VERSION=v0.3.0   # the release your backup container runs
 curl -fsSLO https://raw.githubusercontent.com/codeaddictx10/db-backup/$VERSION/restore-test.sh
 ENV_FILE=/path/to/your/.env RESTORE_VERSION=$VERSION bash restore-test.sh
 ```
@@ -173,12 +261,20 @@ It restores a snapshot you pick into a throwaway local database and leaves it ru
 | `DB_PASSWORD` | — | |
 | `DB_NAME` | — | Required |
 | `DB_URI` | — | MongoDB only |
-| `BACKUP_CRON` | `0 4,18 * * *` | Standard 5-field cron |
-| `RETENTION` | `7d` | Passed to `restic forget --keep-within` |
-| `MIN_INTERVAL_HOURS` | `10` | Gate: skip if a backup succeeded this recently |
-| `RUN_ON_START` | `true` | Catch-up backup on container start |
-| `BACKUP_PAUSED` | `false` | `true` skips every run (cron and startup) and sends a "paused" notification instead |
-| `BACKUP_LABEL` | `$DB_NAME` | restic tag; scopes retention |
+| `BINLOG_ENABLED` | `true` | MySQL only. `false` = plain full dumps on `BACKUP_CRON` |
+| `BASE_CRON` | `3 3 * * 0` | MySQL full dump. Weekly or more often |
+| `BINLOG_UPLOAD_CRON` | `7 * * * *` | Binlog upload and streamer check |
+| `PRUNE_CRON` | `23 2 * * *` | Retention |
+| `BASE_KEEP_LAST` | `2` | Bases always kept, on top of everything within 14 days |
+| `BINLOG_RETENTION` | `15d` | In days. Applies to snapshots and local files |
+| `BINLOG_DIR` | `/state/binlogs` | Must be on a volume |
+| `BINLOG_SERVER_ID` | `1001` | Must differ from every server, replica and other backup container |
+| `BACKUP_CRON` | `0 4,18 * * *` | PostgreSQL, MongoDB, or `BINLOG_ENABLED=false`. Ignored otherwise |
+| `RETENTION` | `7d` | Same; passed to `restic forget --keep-within` |
+| `MIN_INTERVAL_HOURS` | `10` | Gate: skip a dump if one succeeded this recently |
+| `RUN_ON_START` | `true` | Catch-up on container start. With binlogs on, takes a base only if there is none or the newest is over 7 days old |
+| `BACKUP_PAUSED` | `false` | `true` skips every dump, upload and prune, and sends a "paused" notification for skipped dumps. Binlogs keep streaming |
+| `BACKUP_LABEL` | `$DB_NAME` | restic tag, or its prefix (`-base`, `-binlog`); scopes retention |
 | `RESTIC_REPOSITORY` | — | Required |
 | `RESTIC_PASSWORD` | — | Required. Irrecoverable if lost |
 | `AWS_ACCESS_KEY_ID` | — | Required for `s3:` repositories |
@@ -189,7 +285,7 @@ It restores a snapshot you pick into a throwaway local database and leaves it ru
 | `TELEGRAM_CHAT_ID` | — | Negative for groups |
 | `SLACK_WEBHOOK_URL` | — | |
 
-**`MIN_INTERVAL_HOURS` must sit below your shortest gap between runs.** At 04:00 and 18:00 the gaps are 10h and 14h, so `10` is correct. Set it to `20` and your 18:00 backup is skipped every day.
+**`MIN_INTERVAL_HOURS` must sit below your shortest gap between dumps.** With `BACKUP_CRON` at 04:00 and 18:00 the gaps are 10h and 14h, so `10` is correct. Set it to `20` and your 18:00 backup is skipped every day.
 
 ### Build-time (build args, not env vars)
 
@@ -278,26 +374,26 @@ Just set `DB_HOST` to the endpoint. No other changes.
 
 ## Drivers
 
-Each driver exposes exactly two functions. `backup.sh` sources `drivers/$DB_ENGINE.sh` and never knows which engine it got.
+Each driver exposes three functions. `backup.sh` sources `drivers/$DB_ENGINE.sh` and never knows which engine it got.
 
 ```bash
 driver_ext()      # file extension
-driver_dump()     # writes compressed dump to stdout
-driver_restore()  # reads dump from stdin, loads into target
+driver_dump()     # writes an uncompressed dump to stdout
+driver_restore()  # reads a dump from stdin, loads into target ($1 = its file name)
 ```
 
 Adding an engine is one file — no changes to `backup.sh`:
 
 ```bash
 # drivers/mariadb.sh
-driver_ext()  { echo "sql.gz"; }
+driver_ext()  { echo "sql"; }
 driver_dump() {
   MYSQL_PWD="$DB_PASSWORD" mariadb-dump \
     -h "$DB_HOST" -P "${DB_PORT:-3306}" -u "$DB_USER" \
-    --single-transaction --quick "$DB_NAME" | gzip
+    --single-transaction --quick "$DB_NAME"
 }
 driver_restore() {
-  gunzip -c | MYSQL_PWD="$DB_PASSWORD" mariadb \
+  MYSQL_PWD="$DB_PASSWORD" mariadb \
     -h "$DB_HOST" -P "${DB_PORT:-3306}" -u "$DB_USER" "$DB_NAME"
 }
 ```
@@ -323,10 +419,10 @@ An unknown `NOTIFIER` value falls back to `none` rather than erroring: a typo sh
 
 ```
 ❌ idice-prod — fail
-Failed during: database dump
+Failed during: database dump / restic backup
 ```
 
-The stage is tracked through the run, so you know whether it was the dump, the upload, or the prune before you SSH in.
+The stage is tracked through the run, so you know whether it was the dump, the binlog upload, or the prune before you SSH in.
 
 ### Getting Telegram credentials
 
@@ -356,11 +452,11 @@ Optional extension points. Absent = no-op.
 | Hook | When | On failure |
 |---|---|---|
 | `pre-backup.sh` | After gate and lock, before dump | **Aborts the run** |
-| `post-backup.sh` | After prune succeeds | Warns only |
+| `post-backup.sh` | After the dump is uploaded | Warns only |
 
 That asymmetry is deliberate. A failed quiesce means you don't want the dump that follows. A failed mirror-to-secondary doesn't undo a backup that's already safely in R2 — flipping it to "failed" would page you for nothing.
 
-Hooks inherit the environment, including `$SNAPSHOT_ID`, `$DUMP_FILE`, `$DB_NAME`.
+Hooks inherit the environment, including `$DB_NAME` and, for `post-backup.sh`, `$SNAPSHOT_ID`.
 
 ```yaml
     volumes:
@@ -379,20 +475,21 @@ You *can* mount over `/app/backup.sh` to patch behaviour. Avoid it outside debug
 
 ## Retention
 
+The rules for MySQL are [above](#why-keep-14-days-to-restore-the-last-7). PostgreSQL, MongoDB and `BINLOG_ENABLED=false` keep everything within `RETENTION` and prune after each dump. Both go through `prune.sh`:
+
 ```bash
-restic unlock
-restic forget --tag "$LABEL" --group-by tags --keep-within 7d --prune --retry-lock 5m
+docker compose exec backup /app/prune.sh --dry-run   # shows what would be removed
 ```
 
-**`restic unlock` runs before every prune.** Prune needs an exclusive lock on the repository. If the container is stopped while any restic command is running, that command never removes its lock, and every later prune fails with `repository is already locked by PID … on <old container id>`. Restic treats a lock as stale once it goes 30 minutes without a refresh, or when its process is dead on the same host, but it never removes stale locks by itself. The hostname changes each time the container is recreated, so the dead-process check can't match either. `restic unlock` removes only stale locks, so a live lock from another client stays in place, and `--retry-lock 5m` waits for that one to clear. On an image built before this change, clear the lock by hand: `docker exec <container> restic unlock`.
+**`restic unlock` runs before every prune.** Prune needs an exclusive lock on the repository. If the container is stopped while any restic command is running, that command never removes its lock, and every later prune fails with `repository is already locked by PID … on <old container id>`. Restic treats a lock as stale once it goes 30 minutes without a refresh, or when its process is dead on the same host, but it never removes stale locks by itself. The hostname changes each time the container is recreated, so the dead-process check can't match either. `restic unlock` removes only stale locks, so a live lock from another client stays in place, and `--retry-lock` waits for that one to clear. On an image built before this change, clear the lock by hand: `docker exec <container> restic unlock`.
 
-**`--group-by tags` is what makes retention delete anything.** By default restic splits snapshots into groups by host and path, and applies `--keep-within` to each group separately, measured from that group's newest snapshot. Every run here writes its dump to a fresh temp path, and the hostname changes whenever the container is recreated, so each snapshot ends up alone in its own group. It's then always "the newest", so it's always kept. Without this flag, nothing is ever removed and storage grows forever. Grouping by tag puts all of one database's snapshots into a single group.
+**`--group-by ''` is what makes retention delete anything.** restic applies each rule per group of snapshots, and always keeps the newest of a group. By default it groups by host and path. Even `--group-by tags` is wrong here: every base carries its own `binlog-pos` tag, so each one would be alone in its group and kept forever. An empty group-by puts everything matching `--tag` into one group.
 
 **Use `--keep-within`, not `--keep-daily`.** `--keep-daily 7` keeps the last snapshot of each of the last 7 days — with two runs a day it silently discards your 04:00 backup every day. `--keep-within 7d` keeps everything inside the window: all 14 snapshots.
 
-`--tag "$LABEL"` scopes pruning. Several containers can share one bucket with different labels and each prunes only its own snapshots. Get this wrong and one database's retention deletes another's.
+`--tag` scopes pruning. Several containers can share one bucket with different labels and each prunes only its own snapshots. Get this wrong and one database's retention deletes another's.
 
-Storage plateaus rather than growing: each run prunes anything past the window. Because restic deduplicates, 14 snapshots of a slowly-changing database cost well under 14× one dump.
+Storage plateaus rather than growing: each prune removes anything past the window. Because restic deduplicates, 14 snapshots of a slowly-changing database cost well under 14× one dump.
 
 ---
 
@@ -406,10 +503,36 @@ Two different jobs. Don't mix them up:
 ### List snapshots
 
 ```bash
-docker compose exec backup restic snapshots --tag idice-prod
+docker compose exec backup restic snapshots --tag idice-prod-base --tag idice-prod   # MySQL bases, and dumps from older versions
 ```
 
-### Restore
+### Restore to a point in time (MySQL)
+
+Someone dropped a table at 14:05:30 and you want the database as it was just before.
+
+1. **Stop the application**, so nothing else is written.
+2. **Upload the latest binlogs**, so the backup reaches the moment you want:
+   ```bash
+   docker compose exec backup /app/binlog-upload.sh
+   ```
+3. **Restore into an empty database**, best on a separate server, so you can check it while production stays as it is. It needs the same name and charset as the original, and an admin user:
+   ```bash
+   docker compose run --rm \
+     -e DB_HOST=new-mysql -e DB_USER=root -e DB_PASSWORD=... \
+     -e I_UNDERSTAND_THIS_OVERWRITES=yes \
+     --entrypoint /app/restore.sh backup --to "2026-01-31 14:05:30"
+   ```
+   The time is in the container's `TZ`, and the log shows it with its UTC offset. The restore stops at the **start** of that second: changes made during 14:05:30 are not included.
+4. **Check the data**, then point the application at it.
+5. **Take a new base** of the database you now run: `docker compose exec backup /app/backup.sh --force`.
+
+If the server is gone and you just want everything there is, use `--to latest`. It replays every uploaded binlog. If the backup container still runs, do step 2 first: it holds changes up to the moment the server died. It will warn that it can't reach MySQL, and that's fine.
+
+Before it writes anything, the restore checks that the binlogs run from the base to your target without a gap, that they decode cleanly, and that the target database is empty. If a check fails, nothing has been changed.
+
+It must be empty because the dump doesn't remove tables created after the base, and replaying their `CREATE TABLE` would fail halfway. The event scheduler is switched off on the target server during the replay, so scheduled events don't run twice.
+
+### Restore one dump
 
 ```bash
 docker compose run --rm \
@@ -417,7 +540,7 @@ docker compose run --rm \
   --entrypoint /app/restore.sh backup latest
 ```
 
-Pass a snapshot ID instead of `latest` for a specific point in time.
+Pass a snapshot ID instead of `latest` for a specific dump. For MySQL this loads only the base, without the changes since. The target database can have tables in it.
 
 The `I_UNDERSTAND_THIS_OVERWRITES` guard isn't theatre. Restore is the one destructive operation here, and it gets run by someone tired at 3am during an outage.
 
@@ -426,7 +549,7 @@ The `I_UNDERSTAND_THIS_OVERWRITES` guard isn't theatre. Restore is the one destr
 One file, any machine with Docker (your laptop or the server) — no clone needed. Download it from the release you run in production, so the drill tests the same code:
 
 ```bash
-VERSION=v0.2.0   # the release your backup container runs
+VERSION=v0.3.0   # the release your backup container runs
 curl -fsSLO https://raw.githubusercontent.com/codeaddictx10/db-backup/$VERSION/restore-test.sh
 
 RESTORE_VERSION=$VERSION bash restore-test.sh                           # uses .env in the current folder
@@ -449,17 +572,22 @@ The script works out the image name from the version you type: `<prefix><major>`
 
 Needs only Docker — it stops and tells you if Docker is missing or not running. It reads `RESTIC_REPOSITORY`, `RESTIC_PASSWORD` and the R2 keys from the env file (shell env wins; anything missing is prompted for), then:
 
-1. lists the snapshots and asks which one to restore (Enter = latest)
-2. detects the engine from the dump's extension and asks for the server version and target database name
-3. starts a throwaway `restore-test-db` container on `127.0.0.1` — MySQL `3307`, Postgres `5433`, Mongo `27018` (override with `RESTORE_PORT`)
-4. pulls the matching backup image (or builds it, see the table above) and runs the same `restore.sh` production uses against it
-5. prints every table with its row count, plus the connection URL, a shell command, and the teardown command
+1. lists the dumps and asks which one to restore (Enter = latest)
+2. for a MySQL base, asks whether to restore to a point in time instead
+3. detects the engine from the dump's extension and asks for the server version and target database name
+4. starts a throwaway `restore-test-db` container on `127.0.0.1` — MySQL `3307`, Postgres `5433`, Mongo `27018` (override with `RESTORE_PORT`)
+5. pulls the matching backup image (or builds it, see the table above) and runs the same `restore.sh` production uses against it
+6. prints every table with its row count, plus the connection URL, a shell command, and the teardown command
 
 The target is always the throwaway container — `DB_HOST` from your `.env` is never used. Compare the row counts against production, test by hand, then:
 
 ```bash
 docker rm -f restore-test-db && docker network rm restore-test
 ```
+
+#### Into a database you already run
+
+After you pick the snapshot, the script asks where to restore. Choose `2) an existing database` and it asks for host, port, user, password and database name, asks you to type `yes`, creates the database if it's missing, and restores straight into it — no throwaway container. For a database on your own machine (in Docker with a published port, or not), keep the default host `host.docker.internal`; `localhost` is mapped to it, since inside the restore container `localhost` is the container itself. This **overwrites** that database.
 
 Test restores set `RESTORE_SKIP_ROLES=true`: Postgres restores with `--no-owner --no-acl` (the fresh server doesn't have production's roles) and Mongo skips the `admin` database (so production's users don't replace the throwaway server's root login). Production restores are unchanged.
 
@@ -494,7 +622,9 @@ Set `BACKUP_PAUSED=true` on the `backup` service and `docker compose up -d backu
 
 ### Recovery window
 
-Twice daily means worst-case data loss is whatever was written since the last run — up to 14 hours across the overnight gap. If that's unacceptable for a given database, the fix isn't more frequent dumps, it's binlog shipping for point-in-time recovery. Different setup, worth it only if the data justifies it.
+**MySQL:** any second of the last 7 days. Binlogs reach the backup container within about a second and storage every hour, so losing the database server costs you seconds, and losing the backup host with it costs up to an hour. To shorten that, run `BINLOG_UPLOAD_CRON` more often.
+
+**PostgreSQL and MongoDB:** you can only go back to a dump, so worst-case loss is whatever was written since the last run: up to 14 hours across the overnight gap.
 
 ---
 
@@ -514,6 +644,17 @@ docker push ghcr.io/<you>/db-backup:pg16
 
 On ARM hosts, pass the matching `SUPERCRONIC_SHA1` and `TARGETARCH=arm64` — the checksum verification fails the build loudly rather than shipping the wrong binary.
 
+### Tests
+
+```bash
+tests/pitr.sh mysql:8.4       # base, streaming, restarts, broken chain, retention, restore
+tests/pitr.sh mysql:9.7
+tests/engines.sh postgres
+tests/engines.sh mongodb
+```
+
+They need Docker and `jq`, and clean up after themselves.
+
 ---
 
 ## Operations
@@ -522,16 +663,15 @@ On ARM hosts, pass the matching `SUPERCRONIC_SHA1` and `TARGETARCH=arm64` — th
 
 ```bash
 docker compose logs -f backup                                    # live
-docker compose exec backup restic snapshots --tag idice-prod     # what exists
-docker compose exec backup restic stats --tag idice-prod         # storage used
-docker compose exec backup cat /state/last-success               # last success time
+docker compose exec backup restic snapshots --tag idice-prod-base     # what exists
+docker compose exec backup restic stats --mode raw-data               # storage used
+docker compose exec backup ls -l --time-style=full-iso /state/binlogs # binlogs held locally
 ```
 
 ### Force a run
 
 ```bash
-docker compose exec backup rm -f /state/last-success
-docker compose exec backup /app/backup.sh
+docker compose exec backup /app/backup.sh --force
 ```
 
 ### Weekly integrity check
@@ -546,9 +686,9 @@ docker compose exec backup restic check --read-data-subset=5%
 
 ## Troubleshooting
 
-**Backup runs at the wrong hour** — `TZ` isn't set. Supercronic reads the container timezone; without it, `0 4,18 * * *` is UTC.
+**Backup runs at the wrong hour** — `TZ` isn't set. Supercronic reads the container timezone; without it, every schedule is UTC.
 
-**Container starts, no backup, no error** — the gate. Check `/state/last-success`; if a backup succeeded within `MIN_INTERVAL_HOURS`, it correctly skips. `rm` the stamp to force.
+**Container starts, no backup, no error** — the gate. If a dump succeeded within `MIN_INTERVAL_HOURS`, or with binlogs on there is a base from the last 7 days, it correctly skips. Use `backup.sh --force` to run anyway.
 
 **`config file already exists` at startup** — wrong `RESTIC_PASSWORD` against an existing repository. It's telling you the password is wrong. Don't delete the bucket.
 
@@ -558,7 +698,13 @@ docker compose exec backup restic check --read-data-subset=5%
 
 **Notifications stopped, backups fine** — expected behaviour. Notifier failures never fail a run; check `docker logs` for `[notify] ... send failed`.
 
-**Empty or truncated dump** — `backup.sh` checks for a zero-byte dump and aborts, since `mysqldump` can exit 0 having written nothing (wrong DB name, empty schema). If it fires, verify `DB_NAME` and the backup user's grants.
+**Failed during: database dump / restic backup** — the dump tool's own error is in `docker compose logs backup`. `Access denied` means a missing grant. `Lock wait timeout exceeded` means a long query was blocking the base's lock: run it again at a quieter time.
+
+**Streamer keeps retrying** — `can't read binlogs` means the server is unreachable or the `REPLICATION` grants are missing. `A replica with the same server_uuid/server_id` means something else uses the same `BINLOG_SERVER_ID`.
+
+**`binlogs are only complete up to …` on restore** — your target is newer than the last complete upload. Run `/app/binlog-upload.sh` on the backup container and try again.
+
+**Loading a dump by hand fails with `Got a packet bigger than 'max_allowed_packet'`** — dumps use INSERTs of up to 16MB so that they deduplicate well. Use `mysql --max-allowed-packet=1G`. `restore.sh` already does.
 
 **Spurious failure on every reboot** — the startup backup is racing the database. Add a healthcheck with `condition: service_healthy`, or set `RUN_ON_START=false`.
 
@@ -582,4 +728,4 @@ docker compose exec backup restic check --read-data-subset=5%
 
 ## What you end up with
 
-One sidecar container per database. Twice-daily encrypted snapshots in R2, a rolling 7-day window (14 snapshots), catch-up after host reboots, Telegram alerts on start, success, and failure with the failing stage named, and a restore path you've actually tested.
+One sidecar container per database, encrypted snapshots in R2, and Telegram alerts that name the failing stage. For MySQL: restore to any second of the last 7 days. For PostgreSQL and MongoDB: 14 rolling snapshots over 7 days. And a restore path you've actually tested.

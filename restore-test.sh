@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Restore drill: restore a snapshot into a throwaway local database container
-# and leave it running so you can test it by hand. Needs only Docker, and
-# works as a single downloaded file — no clone required.
+# and leave it running so you can test it by hand — or, if you pick it, into
+# an existing database whose connection details it asks for. Needs only
+# Docker, and works as a single downloaded file — no clone required.
 #
 #   ./restore-test.sh                          # repo credentials from ./.env
 #   ENV_FILE=prod.env ./restore-test.sh        # ...or from another file
@@ -73,7 +74,8 @@ log "Reading snapshots from $RESTIC_REPOSITORY"
 LIST=$(restic_run snapshots) || die "could not read the repository — check the URL and credentials"
 
 SNAPS=()
-while IFS= read -r line; do SNAPS+=("$line"); done < <(grep -E '^[0-9a-f]{8}[[:space:]]' <<<"$LIST" || true)
+while IFS= read -r line; do SNAPS+=("$line"); done < <(grep -E '^[0-9a-f]{8}[[:space:]]' <<<"$LIST" \
+  | grep -vE '[[:space:]][^[:space:],]+-binlog([[:space:],]|$)' || true)   # binlogs aren't restorable alone
 N=${#SNAPS[@]}
 (( N )) || die "no snapshots in this repository"
 
@@ -93,23 +95,70 @@ TAG=$(grep -o '"tags":\["[^"]*"' <<<"$INFO" | head -n 1 | sed 's/.*\["//; s/"$//
 # ---------- 4. engine, version, target db ----------
 # The dump's extension (driver_ext) tells us the engine
 case "$DUMP_PATH" in
-  *.sql.gz)     ENGINE=mysql;    NAME=MySQL;      IMG=mysql;    PREFIX=mysql; VER=8.4; PORT=3306;  HOST_PORT=${RESTORE_PORT:-3307} ;;
+  *.sql|*.sql.gz) ENGINE=mysql;    NAME=MySQL;      IMG=mysql;    PREFIX=mysql; VER=8.4; PORT=3306;  HOST_PORT=${RESTORE_PORT:-3307} ;;
   *.dump)       ENGINE=postgres; NAME=PostgreSQL; IMG=postgres; PREFIX=pg;    VER=16;  PORT=5432;  HOST_PORT=${RESTORE_PORT:-5433} ;;
-  *.archive.gz) ENGINE=mongodb;  NAME=MongoDB;    IMG=mongo;    PREFIX=mongo; VER=7;   PORT=27017; HOST_PORT=${RESTORE_PORT:-27018} ;;
+  *.archive|*.archive.gz) ENGINE=mongodb;  NAME=MongoDB;    IMG=mongo;    PREFIX=mongo; VER=7;   PORT=27017; HOST_PORT=${RESTORE_PORT:-27018} ;;
   *) die "can't tell the engine from the snapshot path: ${DUMP_PATH:-<none>}" ;;
 esac
 log "Snapshot $SNAP is a $NAME dump ($(basename "$DUMP_PATH"))"
 
+# A base (tag <label>-base) has binlogs next to it, so it can be rolled forward
+LABEL=$TAG
+RESTORE_ARGS=("$SNAP")
+WHAT_SNAP="snapshot $SNAP"
+export TZ="${TZ:-$(env_get TZ)}"
+TZ=${TZ:-UTC}
+if [[ $ENGINE == mysql && $TAG == *-base ]]; then
+  LABEL=${TAG%-base}
+  echo
+  echo "This is a base backup. To restore to a point in time instead, enter the time"
+  echo "(YYYY-MM-DD HH:MM:SS, $TZ) or 'latest'. The right base is then picked for you."
+  read -rp "Point in time [Enter = just this snapshot]: " TO || true
+  if [[ -n "${TO:-}" ]]; then
+    RESTORE_ARGS=(--to "$TO")
+    WHAT_SNAP="$LABEL as of $TO"
+  fi
+fi
+
 read -rp "$NAME server version [$VER]: " v || true
 VER=${v:-$VER}
+
+echo
+echo "Restore into:"
+echo "  1) a new throwaway database (nothing existing is touched)"
+echo "  2) an existing database you already run (it gets overwritten)"
+read -rp "Choice [1]: " v || true
+case "${v:-1}" in
+  1) TARGET=new ;;
+  2) TARGET=existing ;;
+  *) die "invalid choice: $v" ;;
+esac
 
 DB=""
 if [[ $ENGINE != mongodb ]]; then   # mongorestore restores to the dump's own db names
   DEF_DB=${DB_NAME:-$(env_get DB_NAME)}
-  DEF_DB=${DEF_DB:-$TAG}
+  DEF_DB=${DEF_DB:-$LABEL}
   read -rp "Database name to restore into [$DEF_DB]: " v || true
   DB=${v:-$DEF_DB}
   [[ -n "$DB" ]] || die "database name is required"
+fi
+
+if [[ $TARGET == existing ]]; then
+  [[ $ENGINE == postgres ]] && DEF_USER=postgres || DEF_USER=root
+  read -rp "Host [host.docker.internal = this machine]: " v || true
+  T_HOST=${v:-host.docker.internal}
+  # Inside the restore container, localhost is the container itself
+  [[ $T_HOST == localhost || $T_HOST == 127.0.0.1 ]] && T_HOST=host.docker.internal
+  read -rp "Port [$PORT]: " v || true
+  T_PORT=${v:-$PORT}
+  read -rp "User [$DEF_USER]: " v || true
+  T_USER=${v:-$DEF_USER}
+  read -rsp "Password: " T_PW || true; echo
+
+  echo
+  echo "This OVERWRITES ${DB:-every database in the dump} on $T_HOST:$T_PORT with $WHAT_SNAP."
+  read -rp "Type yes to continue: " v || true
+  [[ "${v:-}" == yes ]] || die "aborted — nothing was changed"
 fi
 
 PW=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
@@ -155,6 +204,47 @@ else
   die "couldn't pull $PUB_IMG — add $NAME ${VER%%.*} to publish.yml, or run from a clone to build it"
 fi
 
+# ---------- 6a. existing database: restore straight into it ----------
+if [[ $TARGET == existing ]]; then
+  urlenc() {
+    local s=$1 o="" c i
+    for ((i = 0; i < ${#s}; i++)); do
+      c=${s:i:1}
+      case $c in [a-zA-Z0-9._~-]) o+=$c ;; *) printf -v c '%%%02X' "'$c"; o+=$c ;; esac
+    done
+    printf '%s' "$o"
+  }
+  # Exported and passed as bare -e so the password never appears in `ps`
+  export DB_PASSWORD="$T_PW"
+  export DB_URI="mongodb://$(urlenc "$T_USER"):$(urlenc "$T_PW")@$T_HOST:$T_PORT/?authSource=admin"
+  WHAT=${DB:-"every database in the dump"}
+
+  log "Restoring $WHAT_SNAP into $WHAT on $T_HOST:$T_PORT"
+  # MySQL and Postgres dumps don't create the database, so create it if missing
+  docker run --rm --add-host host.docker.internal:host-gateway "${REPO_ARGS[@]}" \
+    -e DB_ENGINE="$ENGINE" -e DB_HOST="$T_HOST" -e DB_PORT="$T_PORT" \
+    -e DB_USER="$T_USER" -e DB_PASSWORD -e DB_NAME="$DB" -e DB_URI \
+    -e TZ -e BACKUP_LABEL="$LABEL" -e RESTORE_SKIP_ROLES=true \
+    -e I_UNDERSTAND_THIS_OVERWRITES=yes \
+    --entrypoint bash "$BACKUP_IMG" -c '
+      set -e
+      case $DB_ENGINE in
+        mysql)
+          MYSQL_PWD="$DB_PASSWORD" mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" \
+            -e "CREATE DATABASE IF NOT EXISTS \`$DB_NAME\`" ;;
+        postgres)
+          export PGPASSWORD="$DB_PASSWORD"
+          psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres -tAc \
+            "SELECT 1 FROM pg_database WHERE datname = '\''$DB_NAME'\''" | grep -q 1 \
+            || createdb -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" "$DB_NAME" ;;
+      esac
+      exec /app/restore.sh "$@"' _ "${RESTORE_ARGS[@]}" \
+    || die "restore failed — see the message above"
+
+  log "Restored $WHAT_SNAP into $WHAT on $T_HOST:$T_PORT"
+  exit 0
+fi
+
 # ---------- 6. throwaway database ----------
 if docker container inspect "$CTR" >/dev/null 2>&1; then
   read -rp "A '$CTR' container already exists. Replace it? [y/N]: " v || true
@@ -185,14 +275,14 @@ for i in $(seq 1 90); do
 done
 
 # ---------- 7. restore (the same restore.sh production uses) ----------
-log "Restoring snapshot $SNAP"
+log "Restoring $WHAT_SNAP"
 docker run --rm --network "$NET" "${REPO_ARGS[@]}" \
   -e DB_ENGINE="$ENGINE" -e DB_HOST="$CTR" -e DB_PORT="$PORT" \
   -e DB_USER="$DB_USER" -e DB_PASSWORD="$PW" -e DB_NAME="$DB" \
   -e DB_URI="mongodb://root:$PW@$CTR:$PORT/?authSource=admin" \
-  -e BACKUP_LABEL="$TAG" -e RESTORE_SKIP_ROLES=true \
+  -e TZ -e BACKUP_LABEL="$LABEL" -e RESTORE_SKIP_ROLES=true \
   -e I_UNDERSTAND_THIS_OVERWRITES=yes \
-  --entrypoint /app/restore.sh "$BACKUP_IMG" "$SNAP" \
+  --entrypoint /app/restore.sh "$BACKUP_IMG" "${RESTORE_ARGS[@]}" \
   || die "restore failed — '$CTR' is left running for inspection (docker logs $CTR)"
 
 # ---------- 8. row counts ----------
@@ -227,7 +317,7 @@ show_counts || echo "(couldn't read row counts — check by hand)"
 # ---------- 9. hand-off ----------
 cat <<EOF
 
-==> Restored snapshot $SNAP into a throwaway $NAME $VER. It keeps running until you remove it.
+==> Restored $WHAT_SNAP into a throwaway $NAME $VER. It keeps running until you remove it.
 
   host      127.0.0.1
   port      $HOST_PORT

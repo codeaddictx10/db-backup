@@ -1,19 +1,51 @@
 #!/usr/bin/env bash
+# Full dump, streamed into restic. With point-in-time recovery on, this is the
+# weekly base; otherwise it is the whole backup, on BACKUP_CRON.
+#
+#   backup.sh             scheduled run (skips if one succeeded recently)
+#   backup.sh --force     run now, whatever the last run was
+#   backup.sh --startup   container start: only if a run was missed
+#   backup.sh --dump      internal: the command restic reads the dump from
 set -euo pipefail
+source /app/lib.sh
 
-log() { echo "[backup $(date '+%F %T')] $*"; }
+MODE="${1:-}"
+POS_FILE="${STATE_DIR}/base-position"
 
-STATE_DIR=/state
-STAMP="${STATE_DIR}/last-success"
-LOCK="${STATE_DIR}/backup.lock"
-LABEL="${BACKUP_LABEL:-$DB_NAME}"
+# ---------- dump mode (run by restic) ----------
+# If this exits non-zero, restic saves no snapshot.
+if [[ "$MODE" == --dump ]]; then
+  pitr_enabled || { driver_dump; exit; }
 
-# ---------- load drivers ----------
-source "/app/drivers/${DB_ENGINE}.sh"
+  # The binlog position is a comment in the first lines of the dump. Copy those
+  # by hand until it shows up, then let cat stream the rest at full speed.
+  driver_dump | {
+    found=""
+    for (( i = 0; i < 200; i++ )); do
+      IFS= read -r line || break
+      printf '%s\n' "$line"
+      if [[ "$line" =~ SOURCE_LOG_FILE=\'([^\']+)\',\ SOURCE_LOG_POS=([0-9]+) ]]; then
+        found="${BASH_REMATCH[1]}:${BASH_REMATCH[2]}"
+        break
+      fi
+    done
+    [[ -n "$found" ]] || { log "no binlog position in the dump header"; exit 1; }
+    now=$(mysql_query 'SELECT UNIX_TIMESTAMP()')
+    printf '%s %s\n' "$found" "$now" > "$POS_FILE"
+    cat
+  }
+  exit
+fi
 
-NOTIFIER_FILE="/app/notifiers/${NOTIFIER:-none}.sh"
-[[ -f "$NOTIFIER_FILE" ]] || NOTIFIER_FILE="/app/notifiers/none.sh"
-source "$NOTIFIER_FILE"
+if pitr_enabled; then
+  TAG="$BASE_TAG"
+  STAMP="${STATE_DIR}/last-success-base"
+  KIND="Base backup"
+else
+  TAG="$LABEL"
+  STAMP="${STATE_DIR}/last-success"
+  KIND="Backup"
+fi
 
 # ---------- 0. pause ----------
 if [[ "${BACKUP_PAUSED:-false}" == "true" ]]; then
@@ -23,10 +55,17 @@ if [[ "${BACKUP_PAUSED:-false}" == "true" ]]; then
 fi
 
 # ---------- 1. gate ----------
-if [[ -f "$STAMP" ]]; then
+if [[ "$MODE" == --startup ]] && pitr_enabled; then
+  # A restart must not cost a full dump: only fill in a missing or missed base
+  NEWEST=$(list_snapshots "$BASE_TAG" | head -n 1 | cut -f1)
+  if [[ -n "$NEWEST" ]] && (( $(date +%s) - NEWEST < 7 * 86400 )); then
+    log "newest base is from $(date -d "@$NEWEST" '+%F %T') — no startup base needed"
+    exit 0
+  fi
+elif [[ "$MODE" != --force && -f "$STAMP" ]]; then
   AGE=$(( ( $(date +%s) - $(stat -c %Y "$STAMP") ) / 3600 ))
   if (( AGE < ${MIN_INTERVAL_HOURS:-10} )); then
-    log "last success ${AGE}h ago (< ${MIN_INTERVAL_HOURS}h) — skipping"
+    log "last success ${AGE}h ago (< ${MIN_INTERVAL_HOURS:-10}h) — skipping"
     exit 0
   fi
 fi
@@ -34,22 +73,14 @@ fi
 # ---------- 2. lock ----------
 command -v flock >/dev/null || { log "FATAL: flock not found — cannot guarantee single-run"; exit 1; }
 
-exec 9>"$LOCK"
+exec 9>"${STATE_DIR}/backup.lock"
 flock -n 9 || { log "another run in progress — exiting"; exit 0; }
 
 # ---------- 3. failure trap ----------
-FAILED_AT="unknown"
-on_error() {
-  log "FAILED during: ${FAILED_AT}"
-  notify_send fail "Failed during: ${FAILED_AT}" || true
-}
-trap on_error ERR
+trap_errors
 
 START_TS=$(date +%s)
-notify_send start "Backup started" || true
-
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+notify_send start "${KIND} started" || true
 
 # ---------- 4. pre-hook (failure aborts) ----------
 if [[ -x /app/hooks/pre-backup.sh ]]; then
@@ -58,44 +89,68 @@ if [[ -x /app/hooks/pre-backup.sh ]]; then
   /app/hooks/pre-backup.sh
 fi
 
-# ---------- 5. dump ----------
-FAILED_AT="database dump"
-DUMP_FILE="${TMP}/${LABEL}-$(date +%F_%H-%M-%S).$(driver_ext)"
-log "dumping ${DB_NAME} from ${DB_HOST:-DB_URI}"
-driver_dump > "$DUMP_FILE"
+# ---------- 5. dump + upload ----------
+if pitr_enabled; then
+  # The streamer must be running first, or the binlogs right after this base
+  # could be missed
+  FAILED_AT="waiting for the binlog streamer (no binlog received yet)"
+  for (( i = 0; i < 300; i++ )); do
+    [[ -n "$(local_binlogs)" ]] && break
+    sleep 1
+  done
+  [[ -n "$(local_binlogs)" ]] || false
+  rm -f "$POS_FILE"
+fi
 
-DUMP_SIZE=$(du -h "$DUMP_FILE" | cut -f1)
-[[ -s "$DUMP_FILE" ]] || { FAILED_AT="dump produced empty file"; false; }
-log "dump complete (${DUMP_SIZE})"
+FAILED_AT="database dump / restic backup"
+log "dumping ${DB_NAME} from ${DB_HOST:-DB_URI} into restic"
+RC=0
+# --retry-lock 1h: the daily prune may still hold the repository
+SUMMARY=$(restic backup --json --retry-lock 1h --host "$LABEL" --tag "$TAG" \
+  --stdin-filename "${LABEL}.$(driver_ext)" --stdin-from-command -- /app/backup.sh --dump \
+  | jq -cR 'fromjson? | select(.message_type == "summary")') || RC=$?
+SNAPSHOT_ID=$(jq -r '.snapshot_id // empty' <<<"$SUMMARY")
+if (( RC )) || [[ -z "$SNAPSHOT_ID" ]]; then
+  # An empty dump still leaves an (empty) snapshot, which must not be restorable
+  [[ -z "$SNAPSHOT_ID" ]] || restic forget "$SNAPSHOT_ID" --retry-lock 5m || true
+  false
+fi
+ADDED=$(jq -r '.data_added_packed' <<<"$SUMMARY" | numfmt --to=iec --suffix=B)
+TOTAL=$(jq -r '.total_bytes_processed' <<<"$SUMMARY" | numfmt --to=iec --suffix=B)
+log "snapshot ${SNAPSHOT_ID:0:8}: dump ${TOTAL}, ${ADDED} uploaded"
 
-# ---------- 6. upload ----------
-FAILED_AT="restic backup"
-log "uploading to restic repository"
-SNAPSHOT_ID=$(restic backup "$DUMP_FILE" --tag "$LABEL" --json --retry-lock 5m \
-  | grep '"message_type":"summary"' \
-  | sed -E 's/.*"snapshot_id":"([a-f0-9]+)".*/\1/')
-log "snapshot ${SNAPSHOT_ID}"
+# ---------- 6. record the binlog position ----------
+if pitr_enabled; then
+  FAILED_AT="recording the binlog position on the base"
+  read -r POS POS_TIME < "$POS_FILE"
+  SERVER=$(mysql_query 'SELECT @@server_uuid')
+  restic tag --retry-lock 30m "$SNAPSHOT_ID" \
+    --add "binlog-pos=${POS}" --add "binlog-time=${POS_TIME}" --add "server=${SERVER}"
+  # Changing tags gives the snapshot a new ID
+  SNAPSHOT_ID=$(list_snapshots "$BASE_TAG" | grep -F "binlog-pos=${POS}" | head -n 1 | cut -f2)
+  log "base is consistent with binlog ${POS}"
 
-# ---------- 7. retention ----------
-FAILED_AT="restic forget/prune"
-log "pruning to ${RETENTION}"
-# Prune needs an exclusive lock, so a lock left by a restic process killed
-# mid-run (e.g. container stopped) would block it forever. `unlock` only
-# removes stale locks (no refresh for 30 min, or dead PID on this host), so
-# live locks from other clients are untouched; --retry-lock waits for those.
-restic unlock
-# Group by tag: the default (host + path) puts every snapshot in its own
-# group, since the dump path and container hostname change each run, and
-# --keep-within then never removes anything.
-restic forget --tag "$LABEL" --group-by tags --keep-within "${RETENTION}" --prune --retry-lock 5m
+  FAILED_AT="checking binlog ${POS%:*} was streamed (this base has no binlogs to replay)"
+  for (( i = 0; i < 60; i++ )); do
+    [[ -f "${BINLOG_DIR}/${POS%:*}" ]] && break
+    sleep 1
+  done
+  [[ -f "${BINLOG_DIR}/${POS%:*}" ]] || false
+fi
+
+# ---------- 7. retention (with binlogs on, PRUNE_CRON does it) ----------
+if ! pitr_enabled; then
+  FAILED_AT="restic forget/prune"
+  NOTIFIER=none /app/prune.sh   # this script sends the notification
+fi
 
 # ---------- 8. success ----------
 touch "$STAMP"
 DURATION=$(( $(date +%s) - START_TS ))
-SNAPSHOT_COUNT=$(restic snapshots --tag "$LABEL" --json | grep -o '"short_id"' | wc -l)
+SNAPSHOT_COUNT=$(list_snapshots "$TAG" | wc -l)
 
 # ---------- 9. post-hook (failure only warns) ----------
-export SNAPSHOT_ID DUMP_FILE
+export SNAPSHOT_ID
 if [[ -x /app/hooks/post-backup.sh ]]; then
   log "running post-backup hook"
   /app/hooks/post-backup.sh || log "WARN: post-backup hook failed (backup itself is safe)"
@@ -103,7 +158,8 @@ fi
 
 trap - ERR
 log "done in ${DURATION}s"
-notify_send success "Size: ${DUMP_SIZE}
+notify_send success "${KIND} done
+Added: ${ADDED} (dump: ${TOTAL})
 Duration: ${DURATION}s
 Snapshot: ${SNAPSHOT_ID:0:8}
-Retained: ${SNAPSHOT_COUNT} snapshots (${RETENTION})" || true
+Retained: ${SNAPSHOT_COUNT} snapshots" || true
